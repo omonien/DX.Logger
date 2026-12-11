@@ -169,23 +169,32 @@ The provider uses a worker thread that:
 
 ### Error Handling and Outages
 
-Logging never blocks the calling thread, whatever the Seq server does:
+The Seq provider's `Log` never waits for the Seq server, whatever the server
+does. (This is per call and per provider: `TDXLogger` calls all providers one
+after another under one lock, so a provider that does wait - the file provider,
+at most one push timeout per stall - delays the call as a whole.)
 
 1. **Full queue:** `Log` does not wait. When the queue (1000 entries) is full,
-   the entry is dropped and counted in `TSeqLogProvider.Instance.DroppedCount`.
+   the entry is dropped and counted in `TSeqLogProvider.Instance.DroppedCount`;
+   until the queue has drained to half its depth, further entries are dropped
+   without touching the queue.
 2. **Time limits:** every send uses the connection/send/response timeouts above,
    so a server that accepts the connection but never answers costs at most one
    response timeout per send - not the RTL default of about 60 s.
-3. **Circuit breaker:** a send counts as failed on an exception or an HTTP
-   status >= 400 (e.g. 401/403 for a wrong API key, 5xx). The batch is dropped
+3. **Circuit breaker:** a send counts as failed on an exception (no answer,
+   timeout, invalid URL ...) or an HTTP status >= 400 other than 400/413/422
+   (e.g. 401/403 for a wrong API key, 404, 408, 429, 5xx). The batch is dropped
    and sending pauses for the retry backoff (5 s, doubling up to 60 s). Batches
    arriving during the pause are dropped at once, so the queue keeps draining.
    The first successful send ends the pause. A wrong API key therefore costs at
-   most one request per minute.
+   most one request per minute. 400, 413 and 422 reject only that batch (e.g.
+   too large): it is dropped and counted, sending continues.
 4. **Visibility:** when entries start being dropped, one warning is logged
    through the other registered providers (e.g. the text log), and one info
    message with the number of dropped entries when sending works again. At most
    one "dropping" notice per 30 s; the Seq provider never sends its own notices.
+   The notices are logged from a short-lived thread, so the worker never waits
+   for `TDXLogger`'s lock.
 5. **Shutdown:** destroying the provider wakes the worker at once; it waits at
    most for the send in progress, which the time limits bound.
 

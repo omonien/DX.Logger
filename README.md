@@ -161,12 +161,15 @@ Features:
 - Explicit send time limits and a pause after failed sends (circuit breaker)
 - Thread-safe operation
 
-**Behaviour when Seq is slow or down:** `Log` never waits. If the queue is full,
-the entry is dropped and counted (`TSeqLogProvider.Instance.DroppedCount`). Each
-send has short time limits (connect/send/response 3/3/4 s); after a failed send
-(exception or HTTP status >= 400) sending pauses for 5 s, doubling up to 60 s, and
-batches arriving meanwhile are dropped. Start and end of an outage are reported
-once through the other providers (e.g. the text log).
+**Behaviour when Seq is slow or down:** the Seq provider's `Log` never waits for
+Seq. If its queue is full, the entry is dropped and counted
+(`TSeqLogProvider.Instance.DroppedCount`). Each send has short time limits
+(connect/send/response 3/3/4 s); after a failed send (exception, or HTTP status
+>= 400 except 400/413/422, which only drop that batch) sending pauses for 5 s,
+doubling up to 60 s, and batches arriving meanwhile are dropped. Start and end
+of an outage are reported once through the other providers (e.g. the text log).
+Note that `TDXLogger` calls all providers under one lock: the file provider may
+still hold a call for up to 2 s, but only once per stall.
 
 **Configuration:**
 
