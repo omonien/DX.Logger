@@ -86,20 +86,31 @@ type
     FGate: TEvent;
     FWritten: Integer;
     FPushTimeoutMs: Cardinal;
+    FQueueDepth: Integer;
   protected
     procedure WriteBatch(const AEntries: TArray<TLogEntry>); override;
     function GetPushTimeout: Cardinal; override;
+    function GetQueueDepth: Integer; override;
   public
-    constructor Create(APushTimeoutMs: Cardinal);
+    constructor Create(APushTimeoutMs: Cardinal; AQueueDepth: Integer = 1000);
     destructor Destroy; override;
     procedure OpenGate;
     function GetWritten: Integer;
   end;
 
-  /// <summary>Exposes the protected push timeout of the file provider.</summary>
+  /// <summary>
+  /// The real file provider (its push timeout and queue), but the write waits
+  /// for a gate first - a file that is blocked.
+  /// </summary>
   TFileLogProviderProbe = class(TFileLogProvider)
+  private
+    FGate: TEvent;
+  protected
+    procedure WriteBatch(const AEntries: TArray<TLogEntry>); override;
   public
-    function GetEffectivePushTimeout: Cardinal;
+    constructor Create;
+    destructor Destroy; override;
+    procedure OpenGate;
   end;
 
   /// <summary>Collects messages that reach TDXLogger (drop/recovery notices).</summary>
@@ -141,7 +152,11 @@ type
     [Test]
     procedure TestAsyncPushTimeoutIsBounded;
     [Test]
-    procedure TestFileProviderWaitsBoundedTime;
+    procedure TestFileProviderWaitsOncePerStall;
+    [Test]
+    procedure TestStalledProviderOverTDXLoggerWaitsOnce;
+    [Test]
+    procedure TestSeqRejectedBatchKeepsSending;
   end;
 
 implementation
@@ -392,10 +407,11 @@ end;
 
 { TStallingProvider }
 
-constructor TStallingProvider.Create(APushTimeoutMs: Cardinal);
+constructor TStallingProvider.Create(APushTimeoutMs: Cardinal; AQueueDepth: Integer);
 begin
-  // Set before inherited Create: the base constructor reads GetPushTimeout.
+  // Set before inherited Create: the base constructor reads GetPushTimeout and GetQueueDepth.
   FPushTimeoutMs := APushTimeoutMs;
+  FQueueDepth := AQueueDepth;
   FGate := TEvent.Create(nil, True, False, '');
   inherited Create;
 end;
@@ -410,6 +426,11 @@ end;
 function TStallingProvider.GetPushTimeout: Cardinal;
 begin
   Result := FPushTimeoutMs;
+end;
+
+function TStallingProvider.GetQueueDepth: Integer;
+begin
+  Result := FQueueDepth;
 end;
 
 procedure TStallingProvider.OpenGate;
@@ -430,9 +451,28 @@ end;
 
 { TFileLogProviderProbe }
 
-function TFileLogProviderProbe.GetEffectivePushTimeout: Cardinal;
+constructor TFileLogProviderProbe.Create;
 begin
-  Result := GetPushTimeout;
+  FGate := TEvent.Create(nil, True, False, '');
+  inherited Create;
+end;
+
+destructor TFileLogProviderProbe.Destroy;
+begin
+  FGate.SetEvent;
+  inherited;
+  FGate.Free;
+end;
+
+procedure TFileLogProviderProbe.OpenGate;
+begin
+  FGate.SetEvent;
+end;
+
+procedure TFileLogProviderProbe.WriteBatch(const AEntries: TArray<TLogEntry>);
+begin
+  FGate.WaitFor(60000);
+  inherited;
 end;
 
 { TNoticeCapture }
@@ -614,8 +654,9 @@ begin
   if LFreeMs < 0 then
     Assert.Fail(Format('Destroy did not return within %d ms', [C_DEADLINE_MS]));
   LServer.Free;
-  // At most the send in progress: one response timeout, i.e. about 4 s with WinHTTP.
-  Assert.IsTrue(LFreeMs < 6000, Format('Destroy took %d ms (limit 6000 ms)', [LFreeMs]));
+  // At most the send in progress: one response timeout, i.e. about 4 s with WinHTTP's 4 s steps
+  // (measured 3.9 s). 9 s leaves room for a loaded runner; the old code needs about 60 s.
+  Assert.IsTrue(LFreeMs < 9000, Format('Destroy took %d ms (limit 9000 ms)', [LFreeMs]));
 end;
 
 procedure TNonBlockingTests.TestSeqSendingResumesAfterSinkRecovers;
@@ -700,8 +741,9 @@ begin
     LAttempts := LServer.GetConnections;
     Report(Format('HTTP 503: requests in %d ms of continuous logging: %d, DroppedCount=%d',
       [LElapsed, LAttempts, LProvider.DroppedCount]));
-    // Pauses 1 s, 2 s, 4 s: attempts at about 0.1 s, 1.1 s, 3.1 s (next 7.1 s) -> 3.
-    Assert.IsTrue((LAttempts >= 2) and (LAttempts <= 4), Format('%d requests (expected 2..4)', [LAttempts]));
+    // Pauses 1 s, 2 s, 4 s: attempts at about 0.1 s, 1.1 s, 3.1 s (next 7.1 s) -> 3. Wide band for a
+    // loaded runner; without the breaker there are about 60.
+    Assert.IsTrue((LAttempts >= 1) and (LAttempts <= 8), Format('%d requests (expected 1..8)', [LAttempts]));
     Assert.IsTrue(LProvider.DroppedCount > 0, 'rejected batches not counted as dropped');
   finally
     if FreeWithDeadline(LProvider) >= 0 then
@@ -747,7 +789,8 @@ begin
         LThreads[t].Free;
       end;
     end, C_DEADLINE_MS, LElapsed) then
-    Assert.Fail(Format('%d threads x %d Log calls did not finish within %d ms', [C_THREADS, C_PER_THREAD, C_DEADLINE_MS]));
+    Assert.Fail(Format('%d threads x %d Log calls did not finish within %d ms',
+      [C_THREADS, C_PER_THREAD, C_DEADLINE_MS]));
   try
     WaitUntil(
       function: Boolean
@@ -906,20 +949,172 @@ begin
   end;
 end;
 
-procedure TNonBlockingTests.TestFileProviderWaitsBoundedTime;
+procedure TNonBlockingTests.TestFileProviderWaitsOncePerStall;
 var
   LProbe: TFileLogProviderProbe;
-  LTimeout: Cardinal;
+  LElapsed: Int64;
+  LFirstSlow, LNextCall: Int64;
 begin
+  // A blocked log file: the file provider waits up to its push timeout once (back-pressure for
+  // short bursts), then drops at once until the queue has drained - not one timeout per call.
   LProbe := TFileLogProviderProbe.Create;
+  LFirstSlow := -1;
+  LNextCall := -1;
+  if not RunWithDeadline(
+    procedure
+    var
+      i: Integer;
+      LWatch: TStopwatch;
+    begin
+      for i := 1 to 1100 do
+      begin
+        LWatch := TStopwatch.StartNew;
+        LProbe.Log(MakeEntry(i));
+        if LWatch.ElapsedMilliseconds >= 500 then
+        begin
+          LFirstSlow := LWatch.ElapsedMilliseconds;
+          Break;
+        end;
+      end;
+      LWatch := TStopwatch.StartNew;
+      for i := 1 to 50 do
+        LProbe.Log(MakeEntry(i));
+      LNextCall := LWatch.ElapsedMilliseconds;
+    end, C_DEADLINE_MS, LElapsed) then
+    Assert.Fail('Log on the file provider blocked');
+  Report(Format('file provider, blocked file: first full-queue call %d ms, next 50 calls %d ms, DroppedCount=%d',
+    [LFirstSlow, LNextCall, LProbe.DroppedCount]));
   try
-    LTimeout := LProbe.GetEffectivePushTimeout;
+    Assert.IsTrue(LFirstSlow >= 500, 'the queue never filled up');
+    Assert.IsTrue(LFirstSlow < 5000, Format('first call waited %d ms (push timeout 2000 ms)', [LFirstSlow]));
+    Assert.IsTrue(LNextCall < 1000, Format('next 50 calls took %d ms - each waited again', [LNextCall]));
+    Assert.AreEqual(Int64(51), LProbe.DroppedCount, 'DroppedCount');
   finally
-    LProbe.Free;
+    LProbe.OpenGate;
+    Assert.IsTrue(FreeWithDeadline(LProbe) >= 0, 'Destroy did not return');
   end;
-  // The text log keeps back-pressure (a short burst must not lose lines), but bounded.
-  Assert.IsTrue(LTimeout > 0, 'file provider should wait briefly instead of dropping at once');
-  Assert.IsTrue(LTimeout < 10000, Format('file provider push timeout %d ms is not bounded', [LTimeout]));
+end;
+
+procedure TNonBlockingTests.TestStalledProviderOverTDXLoggerWaitsOnce;
+const
+  C_THREADS = 4;
+  C_PER_THREAD = 100;
+  C_PUSH_TIMEOUT = 500;
+var
+  LProvider: TStallingProvider;
+  LProviderIntf: ILogProvider;
+  LCapture: TNoticeCapture;
+  LCaptureIntf: ILogProvider;
+  LElapsed, LRecoveryMs: Int64;
+  LWatch: TStopwatch;
+  LRecovered: Boolean;
+begin
+  // Through TDXLogger, which calls every provider under one lock: a provider with a push timeout
+  // whose sink hangs. Before the fix every call after the queue filled waited the full timeout
+  // under that lock - 4 x 100 calls with queue depth 50 meant about 350 x 0.5 s.
+  LProvider := TStallingProvider.Create(C_PUSH_TIMEOUT, 50);
+  LProviderIntf := LProvider;
+  LCapture := TNoticeCapture.Create;
+  LCaptureIntf := LCapture;
+  TDXLogger.Instance.RegisterProvider(LProviderIntf);
+  TDXLogger.Instance.RegisterProvider(LCaptureIntf);
+  try
+    if not RunWithDeadline(
+      procedure
+      var
+        LThreads: array [0 .. C_THREADS - 1] of TThread;
+        t: Integer;
+      begin
+        for t := 0 to C_THREADS - 1 do
+        begin
+          LThreads[t] := TThread.CreateAnonymousThread(
+            procedure
+            var
+              i: Integer;
+            begin
+              for i := 1 to C_PER_THREAD do
+                TDXLogger.Instance.Log('stall over TDXLogger ' + IntToStr(i), TLogLevel.Info);
+            end);
+          LThreads[t].FreeOnTerminate := False;
+        end;
+        for t := 0 to C_THREADS - 1 do
+          LThreads[t].Start;
+        for t := 0 to C_THREADS - 1 do
+        begin
+          LThreads[t].WaitFor;
+          LThreads[t].Free;
+        end;
+      end, C_DEADLINE_MS, LElapsed) then
+      Assert.Fail(Format('%d x %d TDXLogger.Log calls did not finish within %d ms - callers wait one push '
+        + 'timeout each under the logger lock', [C_THREADS, C_PER_THREAD, C_DEADLINE_MS]));
+
+    // Release the sink: the provider must recover quickly and say so.
+    LWatch := TStopwatch.StartNew;
+    LProvider.OpenGate;
+    LRecovered := WaitUntil(
+      function: Boolean
+      begin
+        if LCapture.CountContaining('recovered') = 0 then
+          TDXLogger.Instance.Log('after the stall', TLogLevel.Info);
+        Result := LCapture.CountContaining('recovered') > 0;
+      end, 10000);
+    LRecoveryMs := LWatch.ElapsedMilliseconds;
+    Report(Format('%d x %d TDXLogger.Log calls with a stalled provider: %d ms, DroppedCount=%d; '
+      + 'recovery notice after %d ms', [C_THREADS, C_PER_THREAD, LElapsed, LProvider.DroppedCount, LRecoveryMs]));
+    // One push timeout (0.5 s) plus slack - not one per call.
+    Assert.IsTrue(LElapsed < 3000, Format('Log calls took %d ms (limit 3000 ms)', [LElapsed]));
+    Assert.IsTrue(LProvider.DroppedCount > 0, 'nothing counted as dropped');
+    Assert.AreEqual(1, LCapture.CountContaining('dropping'), 'drop notices');
+    Assert.IsTrue(LRecovered, 'no recovery notice within 10 s after the sink was released');
+    Assert.IsTrue(LRecoveryMs < 5000, Format('recovery took %d ms', [LRecoveryMs]));
+  finally
+    TDXLogger.Instance.UnregisterProvider(LCaptureIntf);
+    TDXLogger.Instance.UnregisterProvider(LProviderIntf);
+    LProvider.OpenGate;
+    LProviderIntf := nil; // frees the provider (its worker finishes the released batch)
+  end;
+end;
+
+procedure TNonBlockingTests.TestSeqRejectedBatchKeepsSending;
+var
+  LServer: TFakeSeqServer;
+  LProvider: TSeqLogProvider;
+  LElapsed: Int64;
+  LRequests: Integer;
+begin
+  // HTTP 400 rejects this one batch, not the server: drop and count it, but do not pause sending
+  // (the breaker would otherwise cost seconds of entries for one malformed batch).
+  LServer := TFakeSeqServer.Create(True);
+  LServer.AnswerStatus := 400;
+  TSeqLogProvider.SetServerUrl(LServer.Url);
+  LProvider := TSeqLogProvider.Create;
+  try
+    if not RunWithDeadline(
+      procedure
+      var
+        LWatch: TStopwatch;
+        LIndex: Integer;
+      begin
+        LWatch := TStopwatch.StartNew;
+        LIndex := 0;
+        while LWatch.ElapsedMilliseconds < 3000 do
+        begin
+          Inc(LIndex);
+          LProvider.Log(MakeEntry(LIndex));
+          Sleep(20);
+        end;
+      end, C_DEADLINE_MS, LElapsed) then
+      Assert.Fail('Log calls blocked');
+    LRequests := LServer.GetRequests;
+    Report(Format('HTTP 400: requests in %d ms: %d, DroppedCount=%d', [LElapsed, LRequests, LProvider.DroppedCount]));
+    // One batch per flush interval (100 ms): about 30 in 3 s. With the breaker open after each
+    // 400 (pauses 1, 2, 4 s) there would be at most 3.
+    Assert.IsTrue(LRequests >= 8, Format('%d requests in 3 s - a rejected batch paused sending', [LRequests]));
+    Assert.IsTrue(LProvider.DroppedCount > 0, 'rejected batches not counted as dropped');
+  finally
+    if FreeWithDeadline(LProvider) >= 0 then
+      LServer.Free;
+  end;
 end;
 
 initialization

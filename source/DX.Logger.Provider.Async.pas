@@ -12,9 +12,15 @@ unit DX.Logger.Provider.Async;
     - Automatic batching of log messages
     - Clean shutdown handling
     - Never blocks the caller indefinitely: when the queue is full, Log waits
-      at most GetPushTimeout ms (default 0) and then drops the entry. Dropped
-      entries are counted (DroppedCount) and reported once per outage through
-      the other registered providers.
+      at most GetPushTimeout ms (default 0) and then drops the entry. After
+      such a timeout the provider is "saturated": further entries are dropped
+      at once, without waiting, until the worker has drained the queue to half
+      its depth - so during one stall at most one call waits for the timeout.
+      Dropped entries are counted (DroppedCount) and reported once per outage
+      through the other registered providers, from a short-lived thread, so
+      the worker never waits for TDXLogger's lock.
+    Note: TDXLogger calls all providers under one lock, so a provider's wait
+    adds up for concurrent callers; providers should keep Log short.
     
   Usage:
     Inherit from TAsyncLogProvider and implement WriteBatch method:
@@ -43,7 +49,9 @@ type
   private
     FPendingMessages: TThreadedQueue<TLogEntry>;
     FWorkerThread: TThread;
-    FWorkerThreadID: TThreadID;
+    /// <summary>1 after a push timeout until the worker has drained the queue
+    /// to half its depth; while set, Log drops without waiting.</summary>
+    FSaturated: Integer;
     FShutdown: Boolean;
     /// <summary>Counts log entries that have been pushed into the queue but
     /// not yet written by the worker. Decremented after each successful
@@ -141,6 +149,18 @@ const
   /// <summary>Minimum distance between two "dropping" notices of one provider,
   /// so a flapping sink cannot flood the other providers.</summary>
   C_MIN_NOTICE_INTERVAL_MS = 30000;
+  /// <summary>How long finalization waits for notices still being logged.</summary>
+  C_NOTICE_FINALIZE_WAIT_MS = 5000;
+
+var
+  /// <summary>Guards GNoticeFinalizing/GNoticeActive against finalization.</summary>
+  GNoticeLock: TObject;
+  GNoticeFinalizing: Boolean;
+  GNoticeActive: Integer;
+
+threadvar
+  /// <summary>Provider whose notice the current thread is logging (see Log).</summary>
+  GNoticeSource: Pointer;
 
 function MonotonicMs: Int64;
 begin
@@ -159,7 +179,6 @@ begin
   // Start worker thread
   FWorkerThread := TThread.CreateAnonymousThread(WorkerThreadExecute);
   FWorkerThread.FreeOnTerminate := False;
-  FWorkerThreadID := FWorkerThread.ThreadID;
   FWorkerThread.Start;
 end;
 
@@ -225,10 +244,19 @@ procedure TAsyncLogProvider.Log(const AEntry: TLogEntry);
 begin
   if FShutdown then
     Exit;
-  // Entries produced on this provider's own worker thread (its drop/recovery
-  // notices) are not fed back into it: no recursion, no self-inflicted drops.
-  if AEntry.ThreadID = FWorkerThreadID then
+  // This provider's own drop/recovery notices are not fed back into it:
+  // no recursion, no self-inflicted drops.
+  if GNoticeSource = Pointer(Self) then
     Exit;
+
+  // Fast path during a stall: the queue was full and has not drained yet -
+  // drop at once instead of letting every caller wait for the push timeout
+  // (TDXLogger calls providers under one lock, so the waits would add up).
+  if TInterlocked.CompareExchange(FSaturated, 0, 0) <> 0 then
+  begin
+    TInterlocked.Increment(FQueueDroppedCount);
+    Exit;
+  end;
 
   TInterlocked.Increment(FInFlightCount);
   // Waits at most GetPushTimeout ms. If the queue stays full (stalled sink),
@@ -237,6 +265,7 @@ begin
   begin
     TInterlocked.Decrement(FInFlightCount);
     TInterlocked.Increment(FQueueDroppedCount);
+    TInterlocked.Exchange(FSaturated, 1);
   end;
 end;
 
@@ -281,19 +310,53 @@ begin
 end;
 
 procedure TAsyncLogProvider.EmitNotice(const AMessage: string; ALevel: TLogLevel);
+var
+  LSource: Pointer;
+  LProperties: TArray<TPair<string, string>>;
 begin
-  // Runs on the worker thread and holds none of the provider's locks. The
-  // notice reaches the other registered providers; this provider skips it
-  // (see Log), so it cannot recurse into itself.
-  if FShutdown then
+  // The worker must never wait for TDXLogger's lock while it is needed to
+  // drain its queue (callers hold that lock while they push). So the notice
+  // is logged from a short-lived thread. It reaches the other registered
+  // providers; this provider skips it (GNoticeSource, see Log).
+  if FShutdown or not Assigned(GNoticeLock) then
     Exit;
+  LSource := Pointer(Self);
+  LProperties := [
+    TPair<string, string>.Create('SourceContext', 'DX.Logger'),
+    TPair<string, string>.Create('LogProvider', GetProviderName),
+    TPair<string, string>.Create('DroppedCount', IntToStr(GetDroppedCount))];
+
+  // Register the notice under the lock that finalization takes: once the
+  // unit is finalizing (before TDXLogger is torn down), no new notice may
+  // touch TDXLogger.Instance, and finalization waits for running ones.
+  TMonitor.Enter(GNoticeLock);
   try
-    TDXLogger.Instance.Log(AMessage, ALevel, '', [
-      TPair<string, string>.Create('SourceContext', 'DX.Logger'),
-      TPair<string, string>.Create('LogProvider', GetProviderName),
-      TPair<string, string>.Create('DroppedCount', IntToStr(GetDroppedCount))]);
+    if GNoticeFinalizing then
+      Exit;
+    Inc(GNoticeActive);
+  finally
+    TMonitor.Exit(GNoticeLock);
+  end;
+
+  try
+    TThread.CreateAnonymousThread(
+      procedure
+      begin
+        GNoticeSource := LSource;
+        try
+          try
+            TDXLogger.Instance.Log(AMessage, ALevel, '', LProperties);
+          except
+            // A notice must never raise.
+          end;
+        finally
+          GNoticeSource := nil;
+          TInterlocked.Decrement(GNoticeActive);
+        end;
+      end).Start;
   except
-    // A notice must never break the worker.
+    // Thread creation failed: give up on this notice.
+    TInterlocked.Decrement(GNoticeActive);
   end;
 end;
 
@@ -315,7 +378,7 @@ begin
       FOutageStartDropped := FNoticeBaseDropped;
       FLastNoticeTick := LNow;
       EmitNotice(Format('DX.Logger: %s is dropping log entries (sink stalled or queue full); '
-        + '%d dropped so far. Callers are not blocked.', [GetProviderName, LDropped - FOutageStartDropped]),
+        + '%d dropped so far; further entries are dropped without waiting.', [GetProviderName, LDropped - FOutageStartDropped]),
         TLogLevel.Warn);
     end;
   end
@@ -355,6 +418,12 @@ begin
         LBatch.Add(LEntry);
       end;
 
+      // End the fast-drop phase once the queue has room again (hysteresis:
+      // half the depth, so callers do not flip between waiting and dropping).
+      if (TInterlocked.CompareExchange(FSaturated, 0, 0) <> 0) and
+         (FPendingMessages.QueueSize <= GetQueueDepth div 2) then
+        TInterlocked.Exchange(FSaturated, 0);
+
       // Flush batch if interval elapsed or we have enough messages
       if (LBatch.Count > 0) and
          ((MilliSecondsBetween(Now, LLastFlush) >= GetFlushInterval) or
@@ -372,6 +441,40 @@ begin
     LBatch.Free;
   end;
 end;
+
+procedure FinalizeNotices;
+var
+  LWaited: Integer;
+begin
+  // This unit uses DX.Logger, so it is finalized before TDXLogger's class
+  // destructor runs. From here on no notice touches TDXLogger.Instance (it
+  // would be re-created during finalization); wait briefly for running ones.
+  TMonitor.Enter(GNoticeLock);
+  try
+    GNoticeFinalizing := True;
+  finally
+    TMonitor.Exit(GNoticeLock);
+  end;
+  LWaited := 0;
+  while (TInterlocked.CompareExchange(GNoticeActive, 0, 0) > 0) and (LWaited < C_NOTICE_FINALIZE_WAIT_MS) do
+  begin
+    Sleep(10);
+    Inc(LWaited, 10);
+  end;
+end;
+
+initialization
+  GNoticeLock := TObject.Create;
+  // Deliberately never freed (see finalization): not a leak to report.
+  {$WARN SYMBOL_PLATFORM OFF}
+  RegisterExpectedMemoryLeak(GNoticeLock);
+  {$WARN SYMBOL_PLATFORM DEFAULT}
+
+finalization
+  FinalizeNotices;
+  // GNoticeLock stays allocated: providers are destroyed later (with
+  // TDXLogger) and their workers may still check it. GNoticeFinalizing keeps
+  // them from logging.
 
 end.
 
