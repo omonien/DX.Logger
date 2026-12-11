@@ -28,7 +28,8 @@ uses
   DX.Logger.Tests.MemoryInfo in 'DX.Logger.Tests.MemoryInfo.pas',
   DX.Logger.Tests.CpuInfo in 'DX.Logger.Tests.CpuInfo.pas',
   DX.Logger.Tests.SystemInfo in 'DX.Logger.Tests.SystemInfo.pas',
-  DX.Logger.Tests.ThreadCpu in 'DX.Logger.Tests.ThreadCpu.pas';
+  DX.Logger.Tests.ThreadCpu in 'DX.Logger.Tests.ThreadCpu.pas',
+  DX.Logger.Tests.NonBlocking in 'DX.Logger.Tests.NonBlocking.pas';
 
 {$IFNDEF TESTINSIGHT}
 var

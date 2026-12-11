@@ -118,6 +118,34 @@ Sets the maximum interval in milliseconds after which a batch is sent (default: 
 TSeqLogProvider.SetFlushInterval(1000);  // Sends at most after 1 second
 ```
 
+### SetConnectionTimeout / SetSendTimeout / SetResponseTimeout
+
+Explicit time limits for every send, in milliseconds (defaults: 3000 / 3000 / 4000).
+The response timeout is the one that matters when Seq accepts the TCP connection
+but never answers. `SetSendTimeout` takes effect on Delphi 11 and later (older RTLs
+have no separate send timeout). Values <= 0 are ignored.
+On Windows, WinHTTP enforces the response timeout in steps of about 4 s
+(measured: 1 s -> 4 s, 5 s -> 8 s), so 4000 is the shortest effective value.
+
+```delphi
+TSeqLogProvider.SetConnectionTimeout(2000);
+TSeqLogProvider.SetResponseTimeout(3000);
+```
+
+### SetRetryBackoff
+
+Pause after a failed send (default: starts at 5000 ms, doubles per consecutive
+failure, at most 60000 ms). During the pause, batches are dropped and counted
+instead of waiting for another timeout.
+
+```delphi
+TSeqLogProvider.SetRetryBackoff(5000, 60000);
+```
+
+The effective values can be read with `GetConnectionTimeout`, `GetSendTimeout`,
+`GetResponseTimeout`, `GetRetryBackoffInitial` and `GetRetryBackoffMax`, e.g. to
+log them at startup.
+
 ## Example
 
 A complete example can be found at `examples/SeqExample/SeqExample.dpr`.
@@ -139,9 +167,29 @@ The provider uses a worker thread that:
 - **Authentication**: `X-Seq-ApiKey` Header
 - **Format**: Newline-delimited JSON (CLEF)
 
-### Error Handling
+### Error Handling and Outages
 
-HTTP errors are silently ignored to prevent logging issues from affecting the application. If needed, error handling can be customized in `SendBatch`.
+Logging never blocks the calling thread, whatever the Seq server does:
+
+1. **Full queue:** `Log` does not wait. When the queue (1000 entries) is full,
+   the entry is dropped and counted in `TSeqLogProvider.Instance.DroppedCount`.
+2. **Time limits:** every send uses the connection/send/response timeouts above,
+   so a server that accepts the connection but never answers costs at most one
+   response timeout per send - not the RTL default of about 60 s.
+3. **Circuit breaker:** a send counts as failed on an exception or an HTTP
+   status >= 400 (e.g. 401/403 for a wrong API key, 5xx). The batch is dropped
+   and sending pauses for the retry backoff (5 s, doubling up to 60 s). Batches
+   arriving during the pause are dropped at once, so the queue keeps draining.
+   The first successful send ends the pause. A wrong API key therefore costs at
+   most one request per minute.
+4. **Visibility:** when entries start being dropped, one warning is logged
+   through the other registered providers (e.g. the text log), and one info
+   message with the number of dropped entries when sending works again. At most
+   one "dropping" notice per 30 s; the Seq provider never sends its own notices.
+5. **Shutdown:** destroying the provider wakes the worker at once; it waits at
+   most for the send in progress, which the time limits bound.
+
+Exceptions are never raised out of the logger.
 
 ## Performance Tips
 

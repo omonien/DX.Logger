@@ -170,6 +170,7 @@
         <DCCReference Include="DX.Logger.Tests.CpuInfo.pas"/>
         <DCCReference Include="DX.Logger.Tests.SystemInfo.pas"/>
         <DCCReference Include="DX.Logger.Tests.ThreadCpu.pas"/>
+        <DCCReference Include="DX.Logger.Tests.NonBlocking.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

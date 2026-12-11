@@ -11,6 +11,10 @@ unit DX.Logger.Provider.Async;
     - Worker thread with message queue
     - Automatic batching of log messages
     - Clean shutdown handling
+    - Never blocks the caller indefinitely: when the queue is full, Log waits
+      at most GetPushTimeout ms (default 0) and then drops the entry. Dropped
+      entries are counted (DroppedCount) and reported once per outage through
+      the other registered providers.
     
   Usage:
     Inherit from TAsyncLogProvider and implement WriteBatch method:
@@ -28,6 +32,7 @@ uses
   System.SysUtils,
   System.Classes,
   System.Generics.Collections,
+  System.Diagnostics,
   DX.Logger;
 
 type
@@ -38,14 +43,29 @@ type
   private
     FPendingMessages: TThreadedQueue<TLogEntry>;
     FWorkerThread: TThread;
+    FWorkerThreadID: TThreadID;
     FShutdown: Boolean;
     /// <summary>Counts log entries that have been pushed into the queue but
     /// not yet written by the worker. Decremented after each successful
     /// WriteBatch. Used by Flush to wait for true drain (queue empty AND
     /// in-flight batch written), not just queue empty.</summary>
     FInFlightCount: Integer;
+    /// <summary>Entries rejected by Log because the queue stayed full.</summary>
+    FQueueDroppedCount: Int64;
+    /// <summary>Entries the concrete provider discarded (ReportDropped).</summary>
+    FSinkDroppedCount: Int64;
+    // Drop-notice state, used by the worker thread only.
+    FOutageActive: Boolean;
+    FOutageStartDropped: Int64;
+    FNoticeBaseDropped: Int64;
+    FLastSeenDropped: Int64;
+    FLastNoticeTick: Int64;
 
     procedure WorkerThreadExecute;
+    procedure WriteBatchChecked(ABatch: TList<TLogEntry>);
+    procedure CheckDropNotice(ABatchDelivered: Boolean);
+    procedure EmitNotice(const AMessage: string; ALevel: TLogLevel);
+    function GetDroppedCount: Int64;
   protected
     /// <summary>
     /// Override this method to implement actual logging
@@ -67,6 +87,27 @@ type
     /// Override to customize queue depth (default: 1000)
     /// </summary>
     function GetQueueDepth: Integer; virtual;
+
+    /// <summary>
+    /// Maximum time in ms that Log waits for room in a full queue before the
+    /// entry is dropped and counted (default: 0 = drop immediately, never
+    /// block the caller). Read once in the constructor. Providers whose sink
+    /// is local and fast may return a short back-pressure window instead;
+    /// never return INFINITE, a stalled sink would then block every caller.
+    /// </summary>
+    function GetPushTimeout: Cardinal; virtual;
+
+    /// <summary>
+    /// Call from WriteBatch when the sink discards entries (e.g. a network
+    /// sink that is down). Counted in DroppedCount and reported through the
+    /// drop notice. Thread-safe.
+    /// </summary>
+    procedure ReportDropped(ACount: Integer);
+
+    /// <summary>
+    /// Name used in drop/recovery notices (default: class name).
+    /// </summary>
+    function GetProviderName: string; virtual;
   public
     constructor Create;
     destructor Destroy; override;
@@ -78,9 +119,16 @@ type
 
     /// <summary>
     /// Flush all pending messages synchronously.
-    /// Blocks until all queued messages have been processed.
+    /// Blocks until all queued messages have been processed (at most 5 s).
     /// </summary>
     procedure Flush;
+
+    /// <summary>
+    /// Total number of log entries this provider has dropped: entries
+    /// rejected because the queue was full plus entries the sink discarded.
+    /// Thread-safe; monotonically increasing.
+    /// </summary>
+    property DroppedCount: Int64 read GetDroppedCount;
   end;
 
 implementation
@@ -89,24 +137,42 @@ uses
   System.SyncObjs,
   System.DateUtils;
 
+const
+  /// <summary>Minimum distance between two "dropping" notices of one provider,
+  /// so a flapping sink cannot flood the other providers.</summary>
+  C_MIN_NOTICE_INTERVAL_MS = 30000;
+
+function MonotonicMs: Int64;
+begin
+  Result := TStopwatch.GetTimeStamp div (TStopwatch.Frequency div 1000);
+end;
+
 { TAsyncLogProvider }
 
 constructor TAsyncLogProvider.Create;
 begin
   inherited Create;
   FShutdown := False;
-  FPendingMessages := TThreadedQueue<TLogEntry>.Create(GetQueueDepth, INFINITE, GetFlushInterval);
-  
+  FPendingMessages := TThreadedQueue<TLogEntry>.Create(GetQueueDepth, GetPushTimeout, GetFlushInterval);
+  FLastNoticeTick := MonotonicMs - C_MIN_NOTICE_INTERVAL_MS;
+
   // Start worker thread
   FWorkerThread := TThread.CreateAnonymousThread(WorkerThreadExecute);
   FWorkerThread.FreeOnTerminate := False;
+  FWorkerThreadID := FWorkerThread.ThreadID;
   FWorkerThread.Start;
 end;
 
 destructor TAsyncLogProvider.Destroy;
 begin
   FShutdown := True;
-  
+
+  // Wake the worker (and any caller waiting for room) right away instead of
+  // after the next pop timeout. The worker finishes at most the batch it is
+  // currently writing; concrete providers bound that with their own timeouts.
+  if Assigned(FPendingMessages) then
+    FPendingMessages.DoShutDown;
+
   // Wait for worker thread to finish
   if Assigned(FWorkerThread) then
   begin
@@ -134,12 +200,43 @@ begin
   Result := 1000;
 end;
 
+function TAsyncLogProvider.GetPushTimeout: Cardinal;
+begin
+  Result := 0;
+end;
+
+function TAsyncLogProvider.GetProviderName: string;
+begin
+  Result := ClassName;
+end;
+
+function TAsyncLogProvider.GetDroppedCount: Int64;
+begin
+  Result := TInterlocked.Read(FQueueDroppedCount) + TInterlocked.Read(FSinkDroppedCount);
+end;
+
+procedure TAsyncLogProvider.ReportDropped(ACount: Integer);
+begin
+  if ACount > 0 then
+    TInterlocked.Add(FSinkDroppedCount, Int64(ACount));
+end;
+
 procedure TAsyncLogProvider.Log(const AEntry: TLogEntry);
 begin
-  if not FShutdown then
+  if FShutdown then
+    Exit;
+  // Entries produced on this provider's own worker thread (its drop/recovery
+  // notices) are not fed back into it: no recursion, no self-inflicted drops.
+  if AEntry.ThreadID = FWorkerThreadID then
+    Exit;
+
+  TInterlocked.Increment(FInFlightCount);
+  // Waits at most GetPushTimeout ms. If the queue stays full (stalled sink),
+  // the entry is dropped and counted - the caller must never hang on logging.
+  if FPendingMessages.PushItem(AEntry) <> TWaitResult.wrSignaled then
   begin
-    TInterlocked.Increment(FInFlightCount);
-    FPendingMessages.PushItem(AEntry);
+    TInterlocked.Decrement(FInFlightCount);
+    TInterlocked.Increment(FQueueDroppedCount);
   end;
 end;
 
@@ -159,6 +256,79 @@ begin
   end;
 end;
 
+procedure TAsyncLogProvider.WriteBatchChecked(ABatch: TList<TLogEntry>);
+var
+  LBatchSize: Integer;
+  LSinkDroppedBefore: Int64;
+  LDelivered: Boolean;
+begin
+  LBatchSize := ABatch.Count;
+  LSinkDroppedBefore := TInterlocked.Read(FSinkDroppedCount);
+  try
+    WriteBatch(ABatch.ToArray);
+    LDelivered := TInterlocked.Read(FSinkDroppedCount) = LSinkDroppedBefore;
+  except
+    // Never let a sink error kill the worker thread. An exception that
+    // escapes WriteBatch means the batch is lost: count it.
+    ReportDropped(LBatchSize);
+    LDelivered := False;
+  end;
+  // Decrement in-flight regardless of WriteBatch outcome - Flush() must
+  // not deadlock if a single batch fails.
+  TInterlocked.Add(FInFlightCount, -LBatchSize);
+  ABatch.Clear;
+  CheckDropNotice(LDelivered);
+end;
+
+procedure TAsyncLogProvider.EmitNotice(const AMessage: string; ALevel: TLogLevel);
+begin
+  // Runs on the worker thread and holds none of the provider's locks. The
+  // notice reaches the other registered providers; this provider skips it
+  // (see Log), so it cannot recurse into itself.
+  if FShutdown then
+    Exit;
+  try
+    TDXLogger.Instance.Log(AMessage, ALevel, '', [
+      TPair<string, string>.Create('SourceContext', 'DX.Logger'),
+      TPair<string, string>.Create('LogProvider', GetProviderName),
+      TPair<string, string>.Create('DroppedCount', IntToStr(GetDroppedCount))]);
+  except
+    // A notice must never break the worker.
+  end;
+end;
+
+procedure TAsyncLogProvider.CheckDropNotice(ABatchDelivered: Boolean);
+var
+  LDropped: Int64;
+  LNow: Int64;
+begin
+  // One notice when an outage starts, one when it ends - never one per
+  // dropped entry. An outage ends with a delivered batch and no new drops
+  // since the previous check.
+  LDropped := GetDroppedCount;
+  if not FOutageActive then
+  begin
+    LNow := MonotonicMs;
+    if (LDropped > FNoticeBaseDropped) and (LNow - FLastNoticeTick >= C_MIN_NOTICE_INTERVAL_MS) then
+    begin
+      FOutageActive := True;
+      FOutageStartDropped := FNoticeBaseDropped;
+      FLastNoticeTick := LNow;
+      EmitNotice(Format('DX.Logger: %s is dropping log entries (sink stalled or queue full); '
+        + '%d dropped so far. Callers are not blocked.', [GetProviderName, LDropped - FOutageStartDropped]),
+        TLogLevel.Warn);
+    end;
+  end
+  else if ABatchDelivered and (LDropped = FLastSeenDropped) then
+  begin
+    FOutageActive := False;
+    FNoticeBaseDropped := LDropped;
+    EmitNotice(Format('DX.Logger: %s recovered; %d log entries were dropped during the outage.',
+      [GetProviderName, LDropped - FOutageStartDropped]), TLogLevel.Info);
+  end;
+  FLastSeenDropped := LDropped;
+end;
+
 procedure TAsyncLogProvider.WorkerThreadExecute;
 var
   LBatch: TList<TLogEntry>;
@@ -175,8 +345,9 @@ begin
       // Try to get a message with timeout
       LWaitResult := FPendingMessages.PopItem(LEntry);
 
-      // Exit if queue was shut down
-      if LWaitResult = TWaitResult.wrAbandoned then
+      // Exit if queue was shut down. Some RTL versions return wrSignaled
+      // with an empty item after DoShutDown, hence the extra check.
+      if (LWaitResult = TWaitResult.wrAbandoned) or FPendingMessages.ShutDown then
         Break;
 
       if LWaitResult = TWaitResult.wrSignaled then
@@ -189,32 +360,14 @@ begin
          ((MilliSecondsBetween(Now, LLastFlush) >= GetFlushInterval) or
           (LBatch.Count >= GetBatchSize)) then
       begin
-        var LBatchSize: Integer := LBatch.Count;
-        try
-          WriteBatch(LBatch.ToArray);
-        except
-          // Silently ignore errors in WriteBatch to prevent thread crash
-        end;
-        // Decrement in-flight regardless of WriteBatch outcome — Flush() must
-        // not deadlock if a single batch fails. The batch itself logs/reports
-        // its own failure via the concrete provider.
-        TInterlocked.Add(FInFlightCount, -LBatchSize);
-        LBatch.Clear;
+        WriteBatchChecked(LBatch);
         LLastFlush := Now;
       end;
     end;
 
     // Final flush on shutdown
     if LBatch.Count > 0 then
-    begin
-      var LBatchSize: Integer := LBatch.Count;
-      try
-        WriteBatch(LBatch.ToArray);
-      except
-        // Silently ignore errors during shutdown
-      end;
-      TInterlocked.Add(FInFlightCount, -LBatchSize);
-    end;
+      WriteBatchChecked(LBatch);
   finally
     LBatch.Free;
   end;
