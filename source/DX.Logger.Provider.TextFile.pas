@@ -45,6 +45,14 @@ type
     /// Write batch of log entries to file
     /// </summary>
     procedure WriteBatch(const AEntries: TArray<TLogEntry>); override;
+
+    /// <summary>
+    /// The text log is the record of last resort, so a short burst must not
+    /// lose lines: Log waits up to C_FILE_PUSH_TIMEOUT_MS for room in the
+    /// queue (back-pressure, as before) - but no longer indefinitely. Only if
+    /// the file stays blocked longer is the entry dropped and counted.
+    /// </summary>
+    function GetPushTimeout: Cardinal; override;
   public
     constructor Create;
     destructor Destroy; override;
@@ -160,6 +168,8 @@ const
   C_WRITE_RETRY_COUNT = 10;
   /// <summary>Back-off between retries in milliseconds.</summary>
   C_WRITE_RETRY_DELAY_MS = 5;
+  /// <summary>Maximum wait of Log for room in a full queue (see GetPushTimeout).</summary>
+  C_FILE_PUSH_TIMEOUT_MS = 2000;
 
 { TFileLogProvider }
 
@@ -175,6 +185,11 @@ end;
 destructor TFileLogProvider.Destroy;
 begin
   inherited;
+end;
+
+function TFileLogProvider.GetPushTimeout: Cardinal;
+begin
+  Result := C_FILE_PUSH_TIMEOUT_MS;
 end;
 
 class destructor TFileLogProvider.Destroy;
@@ -487,6 +502,9 @@ begin
           // everything here is still wrapped defensively.
           if not LSucceeded then
           begin
+            // Count the lost entries; the base class reports the outage once
+            // through the other providers (outside this lock).
+            ReportDropped(Length(AEntries));
             try
               var LReport: string := Format(
                 '[DX.Logger] TFileLogProvider dropped batch of %d bytes for "%s" ' +

@@ -29,6 +29,21 @@ unit DX.Logger.Provider.Seq;
     shown above). Once registered, entries are delivered once
     TDXLogger.CompleteConfiguration closes the configuration window (or the
     startup timeout elapses).
+
+  Behaviour when Seq is slow or down:
+    - Log never waits for Seq: when the queue (1000 entries) is full, the
+      entry is dropped and counted (DroppedCount).
+    - Every send has explicit time limits (connect/send/response, defaults
+      3/3/4 s, see SetConnectionTimeout etc.). WinHTTP (Windows) enforces the
+      response timeout in steps of about 4 s, so 4 s is the shortest effective
+      value there.
+    - After a failed send (exception or HTTP status >= 400 except 400/413/422,
+      which only drop that batch) the provider pauses
+      sending (5 s, doubling up to 60 s, see SetRetryBackoff); batches that
+      arrive during the pause are dropped and counted instead of waiting for a
+      timeout again. The first successful send ends the pause.
+    - Start and end of an outage are reported once through the other
+      registered providers (e.g. the text log).
 }
 
 interface
@@ -56,9 +71,20 @@ type
     class var FBatchSize: Integer;
     class var FFlushInterval: Integer;
     class var FValidateCertificate: Boolean;
+    class var FConnectionTimeout: Integer;
+    class var FSendTimeout: Integer;
+    class var FResponseTimeout: Integer;
+    class var FRetryBackoffInitial: Integer;
+    class var FRetryBackoffMax: Integer;
     class var FLock: TObject;
   private
-    procedure SendBatch(const ABatch: TArray<TLogEntry>);
+    // Circuit breaker state, used by the worker thread only.
+    FBackoffMs: Integer;
+    FBackoffUntil: Int64;
+    /// <summary>Sends one batch and returns the HTTP status code; 0 when the
+    /// request failed with an exception (no answer, timeout, invalid URL ...);
+    /// 200 when no server is configured. Never raises.</summary>
+    function SendBatch(const ABatch: TArray<TLogEntry>): Integer;
     function LogLevelToSeqLevel(ALevel: TLogLevel): string;
     procedure AcceptAnyCertificate(const Sender: TObject;
       const ARequest: TURLRequest; const Certificate: TCertificate;
@@ -125,6 +151,47 @@ type
     class procedure SetValidateCertificate(AValidate: Boolean);
 
     /// <summary>
+    /// Time limit for establishing the connection in ms (default: 3000).
+    /// Values &lt;= 0 are ignored.
+    /// </summary>
+    class procedure SetConnectionTimeout(AMilliseconds: Integer);
+
+    /// <summary>
+    /// Time limit for sending the request in ms (default: 3000; applied on
+    /// Delphi 11 and later, older RTLs have no separate send timeout).
+    /// Values &lt;= 0 are ignored.
+    /// </summary>
+    class procedure SetSendTimeout(AMilliseconds: Integer);
+
+    /// <summary>
+    /// Time limit for the server's response in ms (default: 4000). This is
+    /// the limit that matters when Seq accepts the connection but never
+    /// answers. On Windows (WinHTTP) the limit is enforced in steps of about
+    /// 4 s - 5000 behaves like 8000. Values &lt;= 0 are ignored.
+    /// </summary>
+    class procedure SetResponseTimeout(AMilliseconds: Integer);
+
+    /// <summary>
+    /// Pause after a failed send: starts at AInitialMilliseconds (default
+    /// 5000) and doubles per consecutive failure up to AMaxMilliseconds
+    /// (default 60000). Batches arriving during the pause are dropped and
+    /// counted. Values &lt;= 0 are ignored; AMax is raised to AInitial if
+    /// smaller.
+    /// </summary>
+    class procedure SetRetryBackoff(AInitialMilliseconds, AMaxMilliseconds: Integer);
+
+    /// <summary>Effective connection timeout in ms.</summary>
+    class function GetConnectionTimeout: Integer;
+    /// <summary>Effective send timeout in ms.</summary>
+    class function GetSendTimeout: Integer;
+    /// <summary>Effective response timeout in ms.</summary>
+    class function GetResponseTimeout: Integer;
+    /// <summary>Initial pause after a failed send in ms.</summary>
+    class function GetRetryBackoffInitial: Integer;
+    /// <summary>Maximum pause after failed sends in ms.</summary>
+    class function GetRetryBackoffMax: Integer;
+
+    /// <summary>
     /// Get singleton instance
     /// </summary>
     class function Instance: TSeqLogProvider;
@@ -156,12 +223,26 @@ uses
   System.SyncObjs,
   System.Net.HttpClient,
   System.DateUtils,
+  System.Diagnostics,
+  System.Math,
   System.JSON;
 
 const
   C_DEFAULT_BATCH_SIZE = 10;
   C_DEFAULT_FLUSH_INTERVAL = 2000; // 2 seconds
   C_QUEUE_DEPTH = 1000;
+  C_DEFAULT_CONNECTION_TIMEOUT = 3000;
+  C_DEFAULT_SEND_TIMEOUT = 3000;
+  /// <summary>WinHTTP enforces the receive timeout in steps of about 4 s
+  /// (measured: 1 s -> 4 s, 5 s -> 8 s); 4 s is the shortest effective value.</summary>
+  C_DEFAULT_RESPONSE_TIMEOUT = 4000;
+  C_DEFAULT_RETRY_BACKOFF_INITIAL = 5000;
+  C_DEFAULT_RETRY_BACKOFF_MAX = 60000;
+
+function MonotonicMs: Int64;
+begin
+  Result := TStopwatch.GetTimeStamp div (TStopwatch.Frequency div 1000);
+end;
 
 { TSeqLogProvider }
 
@@ -294,6 +375,104 @@ begin
   end;
 end;
 
+class procedure TSeqLogProvider.SetConnectionTimeout(AMilliseconds: Integer);
+begin
+  TMonitor.Enter(FLock);
+  try
+    if AMilliseconds > 0 then
+      FConnectionTimeout := AMilliseconds;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSeqLogProvider.SetSendTimeout(AMilliseconds: Integer);
+begin
+  TMonitor.Enter(FLock);
+  try
+    if AMilliseconds > 0 then
+      FSendTimeout := AMilliseconds;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSeqLogProvider.SetResponseTimeout(AMilliseconds: Integer);
+begin
+  TMonitor.Enter(FLock);
+  try
+    if AMilliseconds > 0 then
+      FResponseTimeout := AMilliseconds;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSeqLogProvider.SetRetryBackoff(AInitialMilliseconds, AMaxMilliseconds: Integer);
+begin
+  TMonitor.Enter(FLock);
+  try
+    if AInitialMilliseconds > 0 then
+      FRetryBackoffInitial := AInitialMilliseconds;
+    if AMaxMilliseconds > 0 then
+      FRetryBackoffMax := AMaxMilliseconds;
+    if FRetryBackoffMax < FRetryBackoffInitial then
+      FRetryBackoffMax := FRetryBackoffInitial;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSeqLogProvider.GetConnectionTimeout: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FConnectionTimeout;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSeqLogProvider.GetSendTimeout: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FSendTimeout;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSeqLogProvider.GetResponseTimeout: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FResponseTimeout;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSeqLogProvider.GetRetryBackoffInitial: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FRetryBackoffInitial;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSeqLogProvider.GetRetryBackoffMax: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FRetryBackoffMax;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
 function TSeqLogProvider.GetBatchSize: Integer;
 begin
   if not Assigned(FLock) then
@@ -320,10 +499,53 @@ begin
   end;
 end;
 
-procedure TSeqLogProvider.WriteBatch(const AEntries: TArray<TLogEntry>);
+/// <summary>
+/// HTTP statuses that reject this one batch (malformed or too large), not the
+/// server: drop the batch, but keep sending.
+/// </summary>
+function IsBatchRejected(AStatusCode: Integer): Boolean;
 begin
-  // Send batch to Seq server
-  SendBatch(AEntries);
+  Result := (AStatusCode = 400) or (AStatusCode = 413) or (AStatusCode = 422);
+end;
+
+procedure TSeqLogProvider.WriteBatch(const AEntries: TArray<TLogEntry>);
+var
+  LNow: Int64;
+  LStatus: Integer;
+begin
+  // Circuit breaker: while paused after a failure, drop the batch at once
+  // instead of running into the next timeout. The queue keeps draining, so
+  // callers are never held up by a dead or hanging Seq server.
+  LNow := MonotonicMs;
+  if (FBackoffUntil <> 0) and (LNow < FBackoffUntil) then
+  begin
+    ReportDropped(Length(AEntries));
+    Exit;
+  end;
+
+  LStatus := SendBatch(AEntries);
+  if (LStatus >= 200) and (LStatus < 400) then
+  begin
+    FBackoffMs := 0;
+    FBackoffUntil := 0;
+  end
+  else if IsBatchRejected(LStatus) then
+  begin
+    // The server answered: it is up. Only this batch is lost.
+    ReportDropped(Length(AEntries));
+    FBackoffMs := 0;
+    FBackoffUntil := 0;
+  end
+  else
+  begin
+    // No answer, 401/403 (API key), 404, 408, 429, 5xx ...: pause sending.
+    ReportDropped(Length(AEntries));
+    if FBackoffMs = 0 then
+      FBackoffMs := GetRetryBackoffInitial
+    else
+      FBackoffMs := Min(FBackoffMs * 2, GetRetryBackoffMax);
+    FBackoffUntil := MonotonicMs + FBackoffMs;
+  end;
 end;
 
 function TSeqLogProvider.LogLevelToSeqLevel(ALevel: TLogLevel): string;
@@ -420,7 +642,7 @@ begin
   Accepted := True;
 end;
 
-procedure TSeqLogProvider.SendBatch(const ABatch: TArray<TLogEntry>);
+function TSeqLogProvider.SendBatch(const ABatch: TArray<TLogEntry>): Integer;
 var
   LHttpClient: THTTPClient;
   LRequest: IHTTPRequest;
@@ -428,52 +650,74 @@ var
   LPayload: TStringBuilder;
   LEntry: TLogEntry;
   LStream: TStringStream;
+  LUrl, LApiKey: string;
+  LValidateCertificate: Boolean;
+  LConnectionTimeout, LSendTimeout, LResponseTimeout: Integer;
 begin
-  // Skip if no server URL configured
-  if FServerUrl = '' then
-    Exit;
-
-  LHttpClient := THTTPClient.Create;
+  // Snapshot the configuration (thread-safe; FLock is created in initialization)
+  TMonitor.Enter(FLock);
   try
-    if not FValidateCertificate then
-      LHttpClient.OnValidateServerCertificate := AcceptAnyCertificate;
+    LUrl := FServerUrl;
+    LApiKey := FApiKey;
+    LValidateCertificate := FValidateCertificate;
+    LConnectionTimeout := FConnectionTimeout;
+    LSendTimeout := FSendTimeout;
+    LResponseTimeout := FResponseTimeout;
+  finally
+    TMonitor.Exit(FLock);
+  end;
 
-    LPayload := TStringBuilder.Create;
+  // Skip if no server URL configured (nothing to deliver, not a failure)
+  if LUrl = '' then
+    Exit(200);
+
+  // Never raise out of the logger: every exception - creating the client,
+  // an invalid URL in GetRequest, formatting, the request itself - counts as
+  // a failed send (0). WriteBatch drops the batch and pauses sending.
+  Result := 0;
+  try
+    LHttpClient := THTTPClient.Create;
     try
-      // Build newline-delimited JSON (CLEF format)
-      for LEntry in ABatch do
-      begin
-        LPayload.AppendLine(FormatCLEF(LEntry));
-      end;
+      if not LValidateCertificate then
+        LHttpClient.OnValidateServerCertificate := AcceptAnyCertificate;
 
-      LStream := TStringStream.Create(LPayload.ToString, TEncoding.UTF8);
+      // Explicit, short limits: the RTL defaults (about 60 s) let a server that
+      // accepts the connection but never answers stall the queue for minutes.
+      LHttpClient.ConnectionTimeout := LConnectionTimeout;
+      {$IF CompilerVersion >= 35.0}
+      LHttpClient.SendTimeout := LSendTimeout;
+      {$ENDIF}
+      LHttpClient.ResponseTimeout := LResponseTimeout;
+
+      LPayload := TStringBuilder.Create;
       try
-        // Create request
-        LRequest := LHttpClient.GetRequest('POST', FServerUrl + '/api/events/raw');
-        LRequest.SourceStream := LStream;
+        // Build newline-delimited JSON (CLEF format)
+        for LEntry in ABatch do
+        begin
+          LPayload.AppendLine(FormatCLEF(LEntry));
+        end;
 
-        // Set headers
-        LRequest.SetHeaderValue('Content-Type', 'application/vnd.serilog.clef');
-        if FApiKey <> '' then
-          LRequest.SetHeaderValue('X-Seq-ApiKey', FApiKey);
-
-        // Send request (ignore errors to avoid blocking logging)
+        LStream := TStringStream.Create(LPayload.ToString, TEncoding.UTF8);
         try
+          LRequest := LHttpClient.GetRequest('POST', LUrl + '/api/events/raw');
+          LRequest.SourceStream := LStream;
+          LRequest.SetHeaderValue('Content-Type', 'application/vnd.serilog.clef');
+          if LApiKey <> '' then
+            LRequest.SetHeaderValue('X-Seq-ApiKey', LApiKey);
+
           LResponse := LHttpClient.Execute(LRequest);
-          // Optionally log response status for debugging
-          // if LResponse.StatusCode <> 201 then
-          //   ; // Handle error
-        except
-          // Silently ignore HTTP errors to prevent logging from breaking the app
+          Result := LResponse.StatusCode;
+        finally
+          LStream.Free;
         end;
       finally
-        LStream.Free;
+        LPayload.Free;
       end;
     finally
-      LPayload.Free;
+      LHttpClient.Free;
     end;
-  finally
-    LHttpClient.Free;
+  except
+    Result := 0;
   end;
 end;
 
@@ -583,10 +827,19 @@ begin
 end;
 
 initialization
+  // Lock for the class-level configuration, created once up front (the older
+  // setters still create it lazily if needed).
+  if not Assigned(TSeqLogProvider.FLock) then
+    TSeqLogProvider.FLock := TObject.Create;
   // Set defaults
   TSeqLogProvider.FBatchSize := C_DEFAULT_BATCH_SIZE;
   TSeqLogProvider.FFlushInterval := C_DEFAULT_FLUSH_INTERVAL;
   TSeqLogProvider.FValidateCertificate := True;
+  TSeqLogProvider.FConnectionTimeout := C_DEFAULT_CONNECTION_TIMEOUT;
+  TSeqLogProvider.FSendTimeout := C_DEFAULT_SEND_TIMEOUT;
+  TSeqLogProvider.FResponseTimeout := C_DEFAULT_RESPONSE_TIMEOUT;
+  TSeqLogProvider.FRetryBackoffInitial := C_DEFAULT_RETRY_BACKOFF_INITIAL;
+  TSeqLogProvider.FRetryBackoffMax := C_DEFAULT_RETRY_BACKOFF_MAX;
   TSeqLogProvider.FServerUrl := '';
   TSeqLogProvider.FApiKey := '';
   TSeqLogProvider.FSource := ChangeFileExt(ExtractFileName(ParamStr(0)), '');
