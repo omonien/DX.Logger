@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Logging no longer blocks the caller when a sink stalls.** `TAsyncLogProvider` created its queue
+  with an infinite push timeout, and `TDXLogger.Log` calls every provider under one lock. When Seq
+  accepted the TCP connection but never answered, each batch waited for the HTTP default timeout
+  (about 60 s), the queue (1000 entries) filled up, and every thread that logged - in a server,
+  every request thread - hung until the next batch went through. A server then answered requests
+  only in bursts, once per minute.
+  - `TAsyncLogProvider.Log` waits at most `GetPushTimeout` ms (new virtual, default **0**) and then
+    drops the entry. New `DroppedCount` property (thread-safe) counts entries dropped by a full queue
+    and entries the sink discarded (new protected `ReportDropped`). The in-flight counter stays
+    consistent, so `Flush` still returns.
+  - `TFileLogProvider` keeps back-pressure for short bursts but bounded: `GetPushTimeout` = 2000 ms.
+    Batches it cannot write after all retries now also count in `DroppedCount`.
+  - `TSeqLogProvider` sends with explicit time limits (new `SetConnectionTimeout` /
+    `SetSendTimeout` / `SetResponseTimeout`, defaults 3000 / 3000 / 4000 ms; WinHTTP enforces the
+    response timeout in steps of about 4 s) and pauses after a failed
+    send (new `SetRetryBackoff`, 5 s doubling up to 60 s). An exception or HTTP status >= 400 now
+    counts as failure (was silently ignored); batches during the pause are dropped and counted.
+  - Start and end of an outage are reported once through the other providers (warning "... is
+    dropping log entries", info "... recovered; N log entries were dropped"), at most one drop notice
+    per 30 s. Entries logged on a provider's own worker thread are not fed back into it.
+  - `Destroy` wakes the worker immediately (`DoShutDown`) and waits at most for the send in progress.
+
+### Changed
+- Custom providers derived from `TAsyncLogProvider` now drop entries on a full queue instead of
+  blocking. Override `GetPushTimeout` for a (bounded) back-pressure window.
+
+### Tests
+- `DX.Logger.Tests.NonBlocking`: fake Seq endpoint on 127.0.0.1 that accepts connections and never
+  answers (or answers 201/503): log calls return immediately, drops are counted exactly, destroy is
+  bounded, sending resumes after recovery, the breaker limits connection attempts, 8 threads log
+  concurrently without deadlock, one drop notice and one recovery notice per outage, bounded push
+  timeout of the base class and the file provider.
+
 ## [2.0.0] - 2026-08-14
 
 ### Changed (BREAKING)

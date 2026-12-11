@@ -208,10 +208,18 @@ When the log file reaches the maximum size, it's automatically renamed with a ti
 The Seq provider sends structured log events to a [Seq](https://datalust.co/seq) server using the CLEF (Compact Log Event Format).
 
 Features:
-- Asynchronous, non-blocking logging
+- Asynchronous, non-blocking logging - also when Seq hangs or is down
 - Automatic batching of events
 - Configurable batch size and flush interval
+- Explicit send time limits and a pause after failed sends (circuit breaker)
 - Thread-safe operation
+
+**Behaviour when Seq is slow or down:** `Log` never waits. If the queue is full,
+the entry is dropped and counted (`TSeqLogProvider.Instance.DroppedCount`). Each
+send has short time limits (connect/send/response 3/3/4 s); after a failed send
+(exception or HTTP status >= 400) sending pauses for 5 s, doubling up to 60 s, and
+batches arriving meanwhile are dropped. Start and end of an outage are reported
+once through the other providers (e.g. the text log).
 
 **Configuration:**
 
@@ -227,6 +235,12 @@ TSeqLogProvider.SetApiKey('your-api-key-here');
 // Optional: Configure batching
 TSeqLogProvider.SetBatchSize(20);        // Default: 10
 TSeqLogProvider.SetFlushInterval(5000);  // Default: 2000 ms
+
+// Optional: time limits and pause after failures (defaults shown)
+TSeqLogProvider.SetConnectionTimeout(3000);
+TSeqLogProvider.SetSendTimeout(3000);
+TSeqLogProvider.SetResponseTimeout(4000);
+TSeqLogProvider.SetRetryBackoff(5000, 60000);
 
 // Register provider
 TDXLogger.Instance.RegisterProvider(TSeqLogProvider.Instance);
